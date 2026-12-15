@@ -709,6 +709,15 @@ class Config:
         def value(name: str, default: str = "") -> str:
             return os.environ.get(name, file_values.get(name, default)).strip()
 
+        _PERSONAL["rows"] = _parse_row_spec(value("PAIR_ROWS"))
+        _PERSONAL["min_adjacent"] = int(value("PAIR_MIN_ADJACENT", "1") or "1")
+        _PERSONAL["min_time"] = _parse_min_time_spec(value("SESSION_MIN_TIME_BY_DATE"))
+        _MAIL["to"] = [x.strip() for x in value("MAIL_TO").split(",") if x.strip()]
+        _MAIL["user"] = value("MAIL_SMTP_USER")
+        _MAIL["password"] = value("MAIL_SMTP_PASSWORD").replace(" ", "")
+        _MAIL["host"] = value("MAIL_SMTP_HOST", "smtp.gmail.com")
+        _MAIL["port"] = int(value("MAIL_SMTP_PORT", "465") or "465")
+
         token = value("TELEGRAM_BOT_TOKEN")
         chat_id = value("TELEGRAM_CHAT_ID")
         opening_channel_id = value("TELEGRAM_OPENING_CHANNEL_ID")
@@ -1443,6 +1452,130 @@ def extract_sessions(
     return sorted(sessions.values())
 
 
+# --- Personal filter (local fork) -------------------------------------------
+# PAIR_ROWS: optional row range for seat alerts.
+# PAIR_MIN_ADJACENT: optional minimum number of adjacent free seats.
+#                          (adjacency from CGV x-coordinates, so aisles break runs)
+# SESSION_MIN_TIME_BY_DATE: optional comma-separated YYYY-MM-DD@HH:MM rules.
+_PERSONAL: dict[str, Any] = {"rows": None, "min_adjacent": 1, "min_time": {}}
+
+# --- Email mirror (local fork) ----------------------------------------------
+# Set MAIL_TO, MAIL_SMTP_USER and MAIL_SMTP_PASSWORD in your local environment.
+# Every alert sent to the primary Telegram chat is also mailed. Best effort:
+# mail failure is logged and never blocks or retries the Telegram delivery.
+_MAIL: dict[str, Any] = {"to": [], "user": "", "password": "", "host": "smtp.gmail.com", "port": 465}
+_MAIL_SENT: dict[str, float] = {}
+_MAIL_LOCK = threading.Lock()
+
+
+def _mail_enabled() -> bool:
+    return bool(_MAIL["to"] and _MAIL["user"] and _MAIL["password"])
+
+
+def send_alert_mail(text: str, logger: logging.Logger | None = None) -> None:
+    if not _mail_enabled():
+        return
+    key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _MAIL_LOCK:
+        for k, t in list(_MAIL_SENT.items()):
+            if now - t > 3600:
+                del _MAIL_SENT[k]
+        if key in _MAIL_SENT:  # Telegram retries must not duplicate mail
+            return
+        _MAIL_SENT[key] = now
+
+    def worker() -> None:
+        import smtplib
+        from email.message import EmailMessage
+
+        first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "CGV 알림")
+        msg = EmailMessage()
+        msg["Subject"] = f"[용아맥 알림] {re.sub(r'<[^>]+>', '', first)[:80]}"
+        msg["From"] = _MAIL["user"]
+        msg["To"] = ", ".join(_MAIL["to"])
+        msg.set_content(re.sub(r"<[^>]+>", "", text))
+        for attempt in range(3):
+            try:
+                with smtplib.SMTP_SSL(_MAIL["host"], _MAIL["port"], timeout=20,
+                                      context=ssl.create_default_context()) as smtp:
+                    smtp.login(_MAIL["user"], _MAIL["password"])
+                    smtp.send_message(msg)
+                if logger:
+                    logger.info("메일 발송 완료")
+                return
+            except Exception as exc:  # noqa: BLE001
+                if logger:
+                    logger.warning("메일 발송 실패(%d/3): %s", attempt + 1, type(exc).__name__)
+                time.sleep(5 * (attempt + 1))
+        with _MAIL_LOCK:
+            _MAIL_SENT.pop(key, None)
+
+    threading.Thread(target=worker, name="alert-mail", daemon=True).start()
+
+# (row, seat number) -> x coordinate, learned from every seat map (fixed layout).
+_SEAT_X: dict[tuple[str, str], int] = {}
+
+
+def _parse_row_spec(spec: str) -> frozenset[str] | None:
+    rows: set[str] = set()
+    for part in (p.strip().upper() for p in spec.split(",") if p.strip()):
+        if re.fullmatch(r"[A-Z]-[A-Z]", part):
+            rows.update(chr(c) for c in range(ord(part[0]), ord(part[2]) + 1))
+        elif re.fullmatch(r"[A-Z]+", part):
+            rows.add(part)
+        else:
+            raise ConfigurationError(f"PAIR_ROWS 형식 오류: {part}")
+    return frozenset(rows) or None
+
+
+def _parse_min_time_spec(spec: str) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for part in (p.strip() for p in spec.split(",") if p.strip()):
+        m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})@(\d{1,2}):(\d{2})", part)
+        if not m:
+            raise ConfigurationError(f"SESSION_MIN_TIME_BY_DATE 형식 오류: {part}")
+        result[m[1]] = int(m[2]) * 60 + int(m[3])
+    return result
+
+
+def _personal_session_ok(session: "BookingSession") -> bool:
+    floor = _PERSONAL["min_time"].get(session.date)
+    if floor is None:
+        return True
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(session.start_time or ""))
+    if not m:
+        return True  # unknown time: keep rather than silently drop
+    minutes = int(m[1]) * 60 + int(m[2])
+    if int(m[1]) < 6:
+        minutes += 24 * 60  # 00:xx~05:xx late-night shows count as after midnight
+    return minutes >= floor
+
+
+def _adjacent_run_seats(seats: Sequence[tuple[str, str]], need: int) -> tuple[tuple[str, str], ...]:
+    """Seats belonging to a run of >= need physically adjacent free seats."""
+    by_row: dict[str, list[tuple[int, tuple[str, str]]]] = {}
+    for loc in seats:
+        x = _SEAT_X.get(loc)
+        if x is not None:
+            by_row.setdefault(loc[0], []).append((x, loc))
+    keep: list[tuple[str, str]] = []
+    for items in by_row.values():
+        items.sort()
+        row = items[0][1][0]
+        layout = sorted({x for (r, _n), x in _SEAT_X.items() if r == row})
+        step = min((b - a for a, b in zip(layout, layout[1:]) if b > a), default=0)
+        run: list[tuple[int, tuple[str, str]]] = []
+        for item in items + [(None, None)]:
+            if run and item[0] is not None and step and item[0] - run[-1][0] == step:
+                run.append(item)
+                continue
+            if len(run) >= need:
+                keep.extend(loc for _, loc in run)
+            run = [item] if item[0] is not None else []
+    return tuple(sorted(keep, key=_seat_location_sort_key))
+
+
 @dataclasses.dataclass(frozen=True)
 class SeatSnapshot:
     """Seat totals observed for one screening."""
@@ -1556,6 +1689,12 @@ def extract_seat_snapshot(payload: Any, *, scheduled_remaining: int) -> SeatSnap
     row_labels_complete = True
     seat_numbers_complete = True
     for seat in seats.values():
+        # Learn the physical layout from every seat, sold or not.
+        x_raw = str(_direct_value(seat, {"xcoordstartval"}) or "").strip()
+        x_row = _normalize_seat_row(_direct_value(seat, {"seatrownm"}))
+        x_no = _normalize_seat_number(_direct_value(seat, {"seatno"}))
+        if x_raw.isdigit() and x_row and x_no:
+            _SEAT_X[(x_row, x_no)] = int(x_raw)
         if str(_direct_value(seat, {"seatstuscd"}) or "").strip() != "00":
             continue
         if str(_direct_value(seat, {"seatsaleyn"}) or "Y").strip().upper() == "N":
@@ -1574,6 +1713,7 @@ def extract_seat_snapshot(payload: Any, *, scheduled_remaining: int) -> SeatSnap
                 )
                 if seat_number:
                     available_seats.add((seat_row, seat_number))
+
                 else:
                     seat_numbers_complete = False
         else:
@@ -3370,6 +3510,14 @@ def _sweet_seat_snapshot(snapshot: SeatSnapshot) -> SeatSnapshot | None:
 
     if not snapshot.seat_map_complete or snapshot.available_seats is None:
         return None
+    if _PERSONAL["rows"]:
+        in_rows = [loc for loc in snapshot.available_seats if loc[0] in _PERSONAL["rows"]]
+        selected = _adjacent_run_seats(in_rows, max(1, _PERSONAL["min_adjacent"]))
+        return SeatSnapshot(
+            total=snapshot.total, usable=len(selected), mapped_total=snapshot.total,
+            available_rows=tuple(sorted({r for r, _ in selected}, key=_natural_sort_key)),
+            available_seats=selected,
+        )
     selected = tuple(
         (row, number)
         for row, number in snapshot.available_seats
@@ -3760,6 +3908,8 @@ class Watcher(MovieWatcherMixin):
         )
 
     def _send_telegram(self, text: str, *, chat_id: str, reply_markup: dict | None = None) -> None:
+        if str(chat_id) == str(self.config.telegram_chat_id):
+            send_alert_mail(text, self.logger)
         # Do not hold this gate through network I/O. Requests already in flight
         # may complete, but no new request starts after the shared pause is set.
         with self._telegram_send_gate:
@@ -4662,6 +4812,8 @@ class Watcher(MovieWatcherMixin):
                 expected_site=self.config.site_no if self.config.multi_movie_enabled else None,
                 require_movie=self.config.multi_movie_enabled,
             ):
+                if not _personal_session_ok(session):
+                    continue
                 session_map[session.showing_identity] = session
         return session_map
 
